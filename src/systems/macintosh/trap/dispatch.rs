@@ -1607,6 +1607,7 @@ pub(crate) struct TrapTableProcessContext {
     pending_native_trap_calls: HashMap<u16, Vec<NativeTrapCallState>>,
     native_trap_return_counts: HashMap<u32, usize>,
     current_trap_caller: Option<u32>,
+    sane_environment: u16,
 }
 
 /// Trap dispatcher with resource fork access and emulator state.
@@ -2338,6 +2339,9 @@ pub struct TrapDispatcher {
     /// not the JUMP TABLE entry where the trap word lives. None for non-auto-pop
     /// traps. Cleared back to None after the trap returns.
     pub(crate) current_trap_caller: Option<u32>,
+    /// The active application's SANE Environment word; zero is the default.
+    /// Apple Numerics Manual, 2nd ed. (1988), pp. 162-163.
+    pub(crate) sane_environment: u16,
     /// Elapsed null-event sleep requested by WaitNextEvent and waiting to be
     /// applied by the runner before guest execution resumes.
     /// Macintosh Toolbox Essentials 1992, p. 2-22
@@ -4640,6 +4644,7 @@ impl TrapDispatcher {
             current_trap_adapter: TrapAdapterId::Nonterminal,
             current_selector_operation: None,
             current_trap_caller: None,
+            sane_environment: 0,
             pending_wait_sleep_ticks: 0,
             pending_sound_disposal: None,
             pending_wait_next_event_return: None,
@@ -8497,6 +8502,7 @@ impl TrapDispatcher {
             pending_native_trap_calls: HashMap::default(),
             native_trap_return_counts: HashMap::default(),
             current_trap_caller: None,
+            sane_environment: 0,
         })
     }
 
@@ -8527,6 +8533,7 @@ impl TrapDispatcher {
                 pending_native_trap_calls: std::mem::take(&mut self.pending_native_trap_calls),
                 native_trap_return_counts: std::mem::take(&mut self.native_trap_return_counts),
                 current_trap_caller: self.current_trap_caller.take(),
+                sane_environment: self.sane_environment,
             }
         });
 
@@ -8552,6 +8559,7 @@ impl TrapDispatcher {
         self.pending_native_trap_calls = incoming.pending_native_trap_calls;
         self.native_trap_return_counts = incoming.native_trap_return_counts;
         self.current_trap_caller = incoming.current_trap_caller;
+        self.sane_environment = incoming.sane_environment;
         self.trap_table_profile = Some(incoming.profile);
         self.trap_exception_vector_defaults = Some(incoming.default_exception_vectors);
         outgoing
@@ -8562,6 +8570,7 @@ impl TrapDispatcher {
         self.pending_native_trap_calls.clear();
         self.native_trap_return_counts.clear();
         self.current_trap_caller = None;
+        self.sane_environment = 0;
         self.trap_table_profile = None;
         self.trap_exception_vector_defaults = None;
     }

@@ -77,6 +77,7 @@ fn sane_op_name(op: u16) -> &'static str {
         0x1A => "FCOS",
         0x1C => "FTAN",
         0x1E => "FATAN",
+        0x20 => "FRAND",
         _ => "Felems",
     }
 }
@@ -363,7 +364,7 @@ impl super::TrapDispatcher {
                     0x10 => {
                         // FX2Z: convert extended src to dst format. Avoid the
                         // generic path's unused dst and src-format reads.
-                        Extended80::read_from_bus(bus, src_ptr).write_format(bus, dst_ptr, fmt);
+                        self.convert_from_extended(bus, src_ptr, dst_ptr, fmt);
                         return Ok(());
                     }
                     0x18 => {
@@ -452,8 +453,7 @@ impl super::TrapDispatcher {
                 }
                 0x10 => {
                     // FX2Z: convert extended src to dst format
-                    let ext_val = Extended80::read_from_bus(bus, src_ptr);
-                    ext_val.write_format(bus, dst_ptr, fmt);
+                    self.convert_from_extended(bus, src_ptr, dst_ptr, fmt);
                     return Ok(());
                 }
                 0x18 => {
@@ -520,7 +520,7 @@ impl super::TrapDispatcher {
                 0x0D => fp1_result("FNEG", -dst_f),
                 0x0F => fp1_result("FABS", dst_f.abs()),
                 0x12 => fp1_result("FSQRT", libm::sqrt(dst_f)),
-                0x14 => fp1_result("FRTI", libm::rint(dst_f)),
+                0x14 => fp1_result("FRTI", self.round_to_integral(dst_f)),
                 0x16 => fp1_result("FTTI", libm::trunc(dst_f)),
                 0x1A => {
                     let result_ext = dst_ext.logb();
@@ -536,13 +536,26 @@ impl super::TrapDispatcher {
                     }
                     Some(result_ext)
                 }
-                0x01 | 0x17 => {
-                    bus.write_word(dst_ptr, 0);
+                // Environmental control: Apple Numerics Manual, 2nd ed.
+                // (1988), pp. 164-165 and Table E-21 (p. 274).
+                0x01 => {
+                    self.sane_environment = bus.read_word(dst_ptr);
+                    return Ok(());
+                } // FSETENV
+                0x03 => {
+                    bus.write_word(dst_ptr, self.sane_environment);
                     return Ok(());
                 } // FGETENV
-                0x03 | 0x09 | 0x19 | 0x1E => {
+                0x17 => {
+                    bus.write_word(dst_ptr, self.sane_environment);
+                    self.sane_environment = 0;
                     return Ok(());
-                } // FSETENV/FSETXCP/FPROCEXIT
+                } // FPROCENTRY
+                0x19 => {
+                    let exceptions = self.sane_environment & 0x1F00;
+                    self.sane_environment = bus.read_word(dst_ptr) | exceptions;
+                    return Ok(());
+                } // FPROCEXIT
                 0x05 => {
                     bus.write_word(dst_ptr, 0);
                     return Ok(());
@@ -565,6 +578,28 @@ impl super::TrapDispatcher {
         }
 
         Ok(())
+    }
+
+    /// Round to an integral value in the current SANE rounding direction.
+    /// Apple Numerics Manual, 2nd ed. (1988), pp. 52 and 163.
+    fn round_to_integral(&self, value: f64) -> f64 {
+        match self.sane_environment & 0x6000 {
+            0x2000 => value.ceil(),
+            0x4000 => value.floor(),
+            0x6000 => value.trunc(),
+            _ => libm::rint(value),
+        }
+    }
+
+    /// FX2Z: convert the extended value at `src` to format `fmt` at `dst`.
+    /// The integer formats (4 to 6) follow the current rounding direction.
+    fn convert_from_extended(&self, bus: &mut MacMemoryBus, src: u32, dst: u32, fmt: u16) {
+        use super::extended80::Extended80;
+        let mut value = Extended80::read_from_bus(bus, src);
+        if matches!(fmt, 4..=6) {
+            value = Extended80::from(self.round_to_integral(f64::from(value)));
+        }
+        value.write_format(bus, dst, fmt);
     }
 
     /// Handle Elems68K (Pack5) transcendental operations.
@@ -778,6 +813,9 @@ impl super::TrapDispatcher {
             0x1A => libm::cos(x),
             0x1C => libm::tan(x),
             0x1E => libm::atan(x),
+            // FRANDX: the next value in the sequence for the seed x.
+            // Apple Numerics Manual, 2nd ed. (1988), p. 67.
+            0x20 => libm::fmod(16_807.0 * x, 2_147_483_647.0),
             _ => return val,
         };
         // Warn when result is NaN/inf via the shared reporter.
@@ -985,8 +1023,9 @@ impl super::TrapDispatcher {
 mod tests {
     use super::super::extended80::Extended80;
     use super::super::test_helpers::{setup, MockCpu, TEST_SP};
+    use super::super::TrapDispatcher;
     use crate::cpu::{CpuOps, Register};
-    use crate::memory::MemoryBus;
+    use crate::memory::{MacMemoryBus, MemoryBus};
 
     const DST_ADDR: u32 = 0x300000;
     const SRC_ADDR: u32 = 0x300100;
@@ -1405,38 +1444,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_fgetenv() {
-        let (mut disp, mut cpu, mut bus) = setup();
-        let sp = TEST_SP;
-
-        // Pre-fill dst with non-zero to verify it gets cleared
-        bus.write_word(DST_ADDR, 0xFFFF);
-
-        bus.write_word(sp, 0x0001); // FGETENV opcode
-        bus.write_long(sp + 2, DST_ADDR);
-
-        disp.dispatch_sane(true, 0x1EB, &mut cpu, &mut bus);
-
-        let env_word = bus.read_word(DST_ADDR);
-        assert_eq!(env_word, 0, "expected environment word 0, got {}", env_word);
-        assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 6);
+    fn call_fp68k(
+        opcode: u16,
+        disp: &mut TrapDispatcher,
+        cpu: &mut MockCpu,
+        bus: &mut MacMemoryBus,
+        operands: &[u32],
+    ) {
+        cpu.write_reg(Register::A7, TEST_SP);
+        bus.write_word(TEST_SP, opcode);
+        for (index, operand) in operands.iter().enumerate() {
+            bus.write_long(TEST_SP + 2 + 4 * index as u32, *operand);
+        }
+        disp.dispatch_sane(true, 0x1EB, cpu, bus);
+        assert_eq!(
+            cpu.read_reg(Register::A7),
+            TEST_SP + 2 + 4 * operands.len() as u32
+        );
     }
 
     #[test]
-    fn test_fsetenv() {
+    fn pack4_environment_calls_set_get_save_and_restore_the_word() {
         let (mut disp, mut cpu, mut bus) = setup();
-        let sp = TEST_SP;
+        let env = |disp: &mut TrapDispatcher, cpu: &mut MockCpu, bus: &mut MacMemoryBus| {
+            call_fp68k(0x0003, disp, cpu, bus, &[SRC_ADDR]);
+            bus.read_word(SRC_ADDR)
+        };
+        assert_eq!(env(&mut disp, &mut cpu, &mut bus), 0);
 
-        disp.write_fp_extended(&mut bus, DST_ADDR, 0.0);
+        bus.write_word(DST_ADDR, 0x2010);
+        call_fp68k(0x0001, &mut disp, &mut cpu, &mut bus, &[DST_ADDR]);
+        assert_eq!(bus.read_word(DST_ADDR), 0x2010, "FSETENV only reads");
+        assert_eq!(env(&mut disp, &mut cpu, &mut bus), 0x2010);
 
-        bus.write_word(sp, 0x001E); // FSETENV opcode
-        bus.write_long(sp + 2, DST_ADDR);
+        bus.write_word(DST_ADDR, 0xFFFF);
+        call_fp68k(0x0017, &mut disp, &mut cpu, &mut bus, &[DST_ADDR]);
+        assert_eq!(bus.read_word(DST_ADDR), 0x2010, "FPROCENTRY saves the word");
+        assert_eq!(env(&mut disp, &mut cpu, &mut bus), 0);
 
-        disp.dispatch_sane(true, 0x1EB, &mut cpu, &mut bus);
+        // FPROCEXIT keeps exception flags raised since the entry.
+        disp.sane_environment = 0x4100;
+        call_fp68k(0x0019, &mut disp, &mut cpu, &mut bus, &[DST_ADDR]);
+        assert_eq!(env(&mut disp, &mut cpu, &mut bus), 0x2110);
+    }
 
-        // FSETENV is a no-op in the emulator; just verify SP advanced
-        assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 6);
+    #[test]
+    fn pack4_integral_rounding_follows_the_environment() {
+        let values = [2.5, 3.5, -2.5, 0.000_001, -0.000_001];
+        for (environment, expected) in [
+            (0x0000, [2.0, 4.0, -2.0, 0.0, 0.0]),
+            (0x2000, [3.0, 4.0, -2.0, 1.0, 0.0]),
+            (0x4000, [2.0, 3.0, -3.0, 0.0, -1.0]),
+            (0x6000, [2.0, 3.0, -2.0, 0.0, 0.0]),
+        ] {
+            let (mut disp, mut cpu, mut bus) = setup();
+            bus.write_word(DST_ADDR, environment);
+            call_fp68k(0x0001, &mut disp, &mut cpu, &mut bus, &[DST_ADDR]);
+            for (value, expected) in values.into_iter().zip(expected) {
+                disp.write_fp_extended(&mut bus, DST_ADDR, value);
+                call_fp68k(0x0014, &mut disp, &mut cpu, &mut bus, &[DST_ADDR]);
+                assert_eq!(disp.read_fp_extended(&bus, DST_ADDR), expected);
+
+                // FTINTX truncates in every rounding direction.
+                disp.write_fp_extended(&mut bus, DST_ADDR, value);
+                call_fp68k(0x0016, &mut disp, &mut cpu, &mut bus, &[DST_ADDR]);
+                assert_eq!(disp.read_fp_extended(&bus, DST_ADDR), value.trunc());
+
+                disp.write_fp_extended(&mut bus, SRC_ADDR, value);
+                let operands = [DST_ADDR, SRC_ADDR];
+                call_fp68k(0x2010, &mut disp, &mut cpu, &mut bus, &operands);
+                assert_eq!(f64::from(bus.read_word(DST_ADDR) as i16), expected);
+                call_fp68k(0x2810, &mut disp, &mut cpu, &mut bus, &operands);
+                assert_eq!(f64::from(bus.read_long(DST_ADDR) as i32), expected);
+                call_fp68k(0x3010, &mut disp, &mut cpu, &mut bus, &operands);
+                assert_eq!(disp.read_fp_comp(&bus, DST_ADDR), expected);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1483,6 +1566,18 @@ mod tests {
             "expected {expected}, got {result}"
         );
         assert_eq!(cpu.read_reg(Register::A7), TEST_SP + 10);
+    }
+
+    #[test]
+    fn pack5_randomx_steps_the_seed() {
+        for (seed, next) in [
+            (1.0, 16_807.0),
+            (16_807.0, 282_475_249.0),
+            (282_475_249.0, 1_622_650_073.0),
+            (2_147_483_646.0, 2_147_466_840.0),
+        ] {
+            assert_eq!(run_elems_one_addr(0x0020, seed), (next, TEST_SP + 6));
+        }
     }
 
     #[test]
